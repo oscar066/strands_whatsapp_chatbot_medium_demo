@@ -1,0 +1,6 @@
+requests
+boto3
+opensearch-py
+requests-aws4auth
+strands-agents
+strands-agents-tools

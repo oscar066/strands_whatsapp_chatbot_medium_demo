@@ -1,0 +1,330 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Strands WhatsApp Chatbot - Evolution API Integration
+  Unified template for OpenSearch KB and Direct Lambda Webhook.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: 'sup-bot'
+    Description: A prefix for all created resources to ensure uniqueness.
+  
+  OpenSearchInstanceType:
+    Type: String
+    Default: 't3.small.search'
+    Description: The instance type for the OpenSearch domain.
+  
+  OpenSearchIndexName:
+    Type: String
+    Default: 'sup-index'
+    Description: The name of the OpenSearch index for the knowledge base.
+
+  EvolutionApiUrl:
+    Type: String
+    Default: "PLACEHOLDER"
+    Description: Base URL for the Evolution API instance.
+  
+  EvolutionApiKey:
+    Type: String
+    Default: "PLACEHOLDER"
+    NoEcho: true
+    Description: API Key for the Evolution API.
+
+  EvolutionInstanceName:
+    Type: String
+    Default: "PLACEHOLDER"
+    Description: Name of the Evolution API instance to use.
+  
+  GenerationModelId:
+    Type: String
+    Default: "openai.gpt-oss-120b-1:0"
+    Description: Bedrock Model ID for complex reasoning.
+  
+  RerankerModelId:
+    Type: String
+    Default: "openai.gpt-oss-20b-1:0"
+    Description: Bedrock Model ID for fast tasks.
+  
+  EmbeddingModelId:
+    Type: String
+    Default: "amazon.titan-embed-text-v2:0"
+    Description: Bedrock Model ID for embeddings.
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Timeout: 120
+    MemorySize: 2048
+    Architectures: [x86_64]
+    Environment:
+      Variables:
+        LOG_LEVEL: INFO
+
+Resources:
+  # ------------------------------------------------------------------
+  # 1. LAYERS
+  # ------------------------------------------------------------------
+  CommonDepsLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub '${ProjectName}-dependencies'
+      ContentUri: ./layers/common-deps/
+      CompatibleRuntimes: [python3.11]
+    Metadata:
+      BuildMethod: python3.11
+
+  SharedLogicLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub '${ProjectName}-shared-logic'
+      ContentUri: ./layers/shared-logic/
+      CompatibleRuntimes: [python3.11]
+    Metadata:
+      BuildMethod: python3.11
+
+  # ------------------------------------------------------------------
+  # 2. STORAGE & DATABASES
+  # ------------------------------------------------------------------
+  KnowledgeBaseBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-knowledge-base-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  OpenSearchDomain:
+    Type: AWS::OpenSearchService::Domain
+    Properties:
+      DomainName: !Sub '${ProjectName}-domain-${AWS::AccountId}'
+      EngineVersion: 'OpenSearch_2.11'
+      ClusterConfig:
+        InstanceType: !Ref OpenSearchInstanceType
+      EBSOptions:
+        EBSEnabled: true
+        VolumeSize: 10
+      AccessPolicies:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Ref AWS::AccountId }
+            Action: es:ESHttp*
+            Resource: !Sub 'arn:aws:es:${AWS::Region}:${AWS::AccountId}:domain/${ProjectName}-domain-${AWS::AccountId}/*'
+
+  ConversationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${ProjectName}-conversations'
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+      BillingMode: PAY_PER_REQUEST
+
+  ProcessedMessagesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${ProjectName}-processed-messages'
+      AttributeDefinitions:
+        - AttributeName: message_sid
+          AttributeType: S
+      KeySchema:
+        - AttributeName: message_sid
+          KeyType: HASH
+      BillingMode: PAY_PER_REQUEST
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # ------------------------------------------------------------------
+  # 3. API GATEWAY
+  # ------------------------------------------------------------------
+  ServerlessApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: Prod
+      Cors:
+        AllowMethods: "'POST,OPTIONS'"
+        AllowHeaders: "'Content-Type'"
+        AllowOrigin: "'*'"
+
+  # ------------------------------------------------------------------
+  # 4. IAM ROLES
+  # ------------------------------------------------------------------
+  DocumentProcessorLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: BedrockAccessPolicy
+          PolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/amazon.titan-embed-text-v2:0'
+        - PolicyName: S3ReadAccessPolicy
+          PolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:aws:s3:::${ProjectName}-knowledge-base-${AWS::AccountId}/*'
+        - PolicyName: OpenSearchAccessPolicy
+          PolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action: es:ESHttp*
+                Resource: !Sub "${OpenSearchDomain.Arn}/*"
+
+  IndexInitializerLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: OpenSearchAccessPolicy
+          PolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action: es:ESHttp*
+                Resource: !Sub "${OpenSearchDomain.Arn}/*"
+
+  BotExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-Bot-Role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: BedrockAccess
+          PolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action: 
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: '*'
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                Resource: 
+                  - !GetAtt ConversationsTable.Arn
+                  - !GetAtt ProcessedMessagesTable.Arn
+        - PolicyName: OpenSearchAccess
+          PolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action: 
+                  - 'es:ESHttp*'
+                Resource: '*'
+
+  # ------------------------------------------------------------------
+  # 5. FUNCTIONS
+  # ------------------------------------------------------------------
+  DocumentProcessorLambdaFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/document_processor_lambda/
+      Handler: app.lambda_handler
+      Role: !GetAtt DocumentProcessorLambdaRole.Arn
+      Timeout: 900
+      MemorySize: 2048
+      Environment:
+        Variables:
+          OPENSEARCH_ENDPOINT: !GetAtt OpenSearchDomain.DomainEndpoint
+          OPENSEARCH_INDEX: !Ref OpenSearchIndexName
+      Events:
+        S3UploadTrigger:
+          Type: S3
+          Properties:
+            Bucket: !Ref KnowledgeBaseBucket
+            Events: s3:ObjectCreated:*
+
+  IndexInitializerLambdaFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/index_initializer_lambda/
+      Handler: app.lambda_handler
+      Role: !GetAtt IndexInitializerLambdaRole.Arn
+      Timeout: 60
+
+  QABotLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-bot-main'
+      CodeUri: src/whatsapp-chatbot/
+      Handler: app.lambda_handler
+      Role: !GetAtt BotExecutionRole.Arn
+      Layers:
+        - !Ref CommonDepsLayer
+        - !Ref SharedLogicLayer
+      Environment:
+        Variables:
+          EVOLUTION_API_URL: !Ref EvolutionApiUrl
+          EVOLUTION_API_KEY: !Ref EvolutionApiKey
+          EVOLUTION_INSTANCE_NAME: !Ref EvolutionInstanceName
+          CONVERSATION_TABLE: !Ref ConversationsTable
+          PROCESSED_MESSAGES_TABLE: !Ref ProcessedMessagesTable
+          OPENSEARCH_ENDPOINT: !GetAtt OpenSearchDomain.DomainEndpoint
+          OPENSEARCH_INDEX_NAME: !Ref OpenSearchIndexName
+          GENERATION_MODEL_ID: !Ref GenerationModelId
+          RERANKER_MODEL_ID: !Ref RerankerModelId
+          EMBEDDING_MODEL_ID: !Ref EmbeddingModelId
+      Events:
+        WebhookEvent:
+          Type: Api
+          Properties:
+            Path: /webhook
+            Method: POST
+            RestApiId: !Ref ServerlessApi
+
+  # ------------------------------------------------------------------
+  # 6. CUSTOM RESOURCES
+  # ------------------------------------------------------------------
+  OpenSearchIndexCustomResource:
+    Type: AWS::CloudFormation::CustomResource
+    Properties:
+      ServiceToken: !GetAtt IndexInitializerLambdaFunction.Arn
+      OpenSearchEndpoint: !GetAtt OpenSearchDomain.DomainEndpoint
+      IndexName: !Ref OpenSearchIndexName
+
+Outputs:
+  KnowledgeBaseBucketName:
+    Description: "Name of the S3 bucket for uploading FAQ documents."
+    Value: !Ref KnowledgeBaseBucket
+  OpenSearchDomainEndpoint:
+    Description: "Endpoint for the Public OpenSearch domain."
+    Value: !GetAtt OpenSearchDomain.DomainEndpoint
+  WebhookUrl:
+    Description: "Evolution API Webhook URL (Configure this in your Evolution API instance)"
+    Value: !Sub "https://${ServerlessApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/webhook"
